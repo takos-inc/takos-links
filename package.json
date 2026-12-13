@@ -1,0 +1,18 @@
+{
+  "name": "takos-links",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bookmarks, Read-Later & Branded Short URLs with SQLite FTS5, Netscape/JSON import-export, and Streamable-HTTP MCP for Takoform Edge v1",
+  "license": "MIT",
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check": "bun run typecheck && bun run build && bun run test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.8.2"
+  }
+}

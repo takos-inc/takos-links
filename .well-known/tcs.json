@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "tcs.repo/v1",
+  "id": "takos-links",
+  "modulePath": "deploy/takoform-edge-v1",
+  "kind": "worker",
+  "surface": "service",
+  "provider": "edge",
+  "category": "productivity",
+  "tags": ["productivity", "bookmarks", "read-later", "short-url", "mcp"],
+  "suggestedName": "takos-links",
+  "name": {
+    "ja": "Takos Links",
+    "en": "Takos Links"
+  },
+  "description": {
+    "ja": "SQLite FTS5 検索・あとで読む管理・クリック計測付き短縮 URL (/s/:slug)・MCP サーバを備えた Pure-Edge ブックマークアプリです。",
+    "en": "A pure-edge bookmarks, read-later manager, and branded short URL service (/s/:slug) with SQLite FTS5 search, Netscape/JSON import-export, and MCP."
+  },
+  "badge": {
+    "ja": "すぐ試せる",
+    "en": "Quick start"
+  },
+  "iconUrl": "public/icon.svg"
+}
