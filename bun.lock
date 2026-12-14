@@ -4,6 +4,9 @@
   "workspaces": {
     "": {
       "name": "takos-links",
+      "dependencies": {
+        "@takos-inc/edge-kit": "github:takos-inc/edge-kit#57882a96aed4135d9c44daa9efda92357a78c9e6",
+      },
       "devDependencies": {
         "@types/bun": "^1.3.0",
         "typescript": "^5.8.2",
@@ -11,6 +14,8 @@
     },
   },
   "packages": {
+    "@takos-inc/edge-kit": ["@takos-inc/edge-kit@github:takos-inc/edge-kit#57882a9", {}, "takos-inc-edge-kit-57882a9", "sha512-oniru9KzNswswOr4WFk+U0kHUDOVTratIhert0i1IWkClr90BBGawA9/D5HFu69bgD/1V4gXe2dFLcIhOwoCqw=="],
+
     "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
 
     "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],

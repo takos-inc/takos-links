@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+      - name: Install dependencies
+        run: env -u NODE_ENV bun install --frozen-lockfile
+      - name: Typecheck, build & test
+        run: env -u NODE_ENV bun run check
+      - name: Verify committed artifacts match clean build
+        run: |
+          git diff --exit-code -- deploy/takoform-edge-v1/artifacts/worker deploy/takoform-edge-v1/artifacts/assets deploy/takoform-edge-v1/artifacts/migrations
+          test -z "$(git status --porcelain -- deploy/takoform-edge-v1/artifacts/worker deploy/takoform-edge-v1/artifacts/assets deploy/takoform-edge-v1/artifacts/migrations)"
+      - uses: takos-inc/takoform-edge-modules/actions/verify-edge-app@v0.2.0
+        with:
+          allow-unpinned: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          require-pinned: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          run-tofu-validate: "true"

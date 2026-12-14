@@ -1,28 +1,37 @@
 /**
  * Pure WebCrypto authentication for Takoform Edge v1 apps:
- * - Takosumi Accounts OIDC PKCE (authorization code + S256 + JWKS RS256/ES256 verification)
- * - Takosumi Interface OAuth opaque `taksrv_*` token verification via `/oauth/userinfo`
- *   (validating token_use, aud, scope === "mcp.invoke", workspace_id, capsule_id, interface evidence)
- * - Optional APP_ACCESS_TOKEN passphrase/bearer gate
- * - Optional ALLOW_UNAUTHENTICATED_ACCESS (only when OIDC & APP_ACCESS_TOKEN are unset)
- * - MCP Bearer auth via constant-time MCP_AUTH_TOKEN, Takosumi Interface OAuth, or OIDC JWKS Bearer JWT
- * - RFC 9728 OAuth Protected Resource Metadata (/.well-known/oauth-protected-resource)
+ * - MCP Bearer auth via @takos-inc/edge-kit/auth (constant-time MCP_AUTH_TOKEN,
+ *   Takosumi Interface OAuth opaque `taksrv_*` tokens via `/oauth/userinfo`, RFC 9728 metadata)
+ *   plus OIDC JWKS Bearer JWT fallback
+ * - Browser sign-in via Takosumi Accounts OIDC PKCE (authorization code + S256 + JWKS RS256/ES256),
+ *   optional APP_ACCESS_TOKEN passphrase/bearer gate, or ALLOW_UNAUTHENTICATED_ACCESS
  */
 
 import {
-  applySecurityHeaders,
-  base64UrlDecode,
-  buildSetCookie,
+  TAKOSUMI_INTERFACE_TOKEN_PREFIX,
+  authenticateRequest,
+  createInterfaceTokenCache,
+  createProtectedResourceMetadataResponse,
+  extractBearerToken,
+  timingSafeEqual,
+  type InterfaceTokenCache,
+} from "@takos-inc/edge-kit/auth";
+import {
   getCanonicalOrigin,
   jsonResponse,
+  readBoundedBytes,
+  withSecurityHeaders,
+} from "@takos-inc/edge-kit/http";
+import type { McpAuthorizeResult } from "@takos-inc/edge-kit/mcp";
+import {
+  base64UrlDecode,
+  buildSetCookie,
   parseCookies,
   randomToken,
-  readBoundedBytes,
-  readBoundedJson,
+  readBoundedJsonObject,
   sha256Base64Url,
   sha256Hex,
   signCookiePayload,
-  timingSafeEqual,
   verifyCookiePayload,
   verifySameOriginCsrf,
 } from "./security";
@@ -42,6 +51,7 @@ export interface AuthEnv {
   ALLOW_UNAUTHENTICATED_ACCESS?: string;
   MCP_ALLOW_UNAUTHENTICATED?: string;
   __OIDC_FETCH__?: typeof fetch;
+  __INTERFACE_TOKEN_CACHE__?: InterfaceTokenCache;
 }
 
 export type AuthMode = "oidc" | "token" | "open" | "locked";
@@ -102,13 +112,12 @@ const SESSION_COOKIE_NAME = "takos_session";
 const OIDC_TX_COOKIE_NAME = "takos_oidc_tx";
 const SESSION_TTL_SECONDS = 86_400;
 const OIDC_TX_TTL_SECONDS = 600;
-const INTERFACE_TOKEN_PREFIX = "taksrv_";
-const MAX_INTERFACE_BEARER_LENGTH = 8_192;
-const MAX_USERINFO_BYTES = 64 * 1024;
-const MAX_EVIDENCE_ID_LENGTH = 512;
+const MAX_OIDC_DOC_BYTES = 64 * 1024;
+const OIDC_FETCH_TIMEOUT_MS = 10_000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const defaultInterfaceTokenCache = createInterfaceTokenCache({ ttlMs: 30_000, maxEntries: 256 });
 
 export function getAuthMode(env: AuthEnv): AuthMode {
   const issuer = env.OIDC_ISSUER_URL?.trim() ?? "";
@@ -147,14 +156,35 @@ function isAllowedRemoteHttpsUrl(raw: string, allowTestHttp: boolean): boolean {
   }
 }
 
-function boundedId(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= MAX_EVIDENCE_ID_LENGTH &&
-    value === value.trim() &&
-    !/\s/u.test(value)
-  );
+async function fetchBoundedBodyWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  maxBytes: number,
+): Promise<
+  | { ok: true; status: number; bytes: Uint8Array }
+  | { ok: false; status: number; reason: "http" | "size" }
+> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), OIDC_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (res.status !== 200) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, status: res.status, reason: "http" };
+    }
+    const bounded = await readBoundedBytes(res, maxBytes);
+    if (!bounded.ok) {
+      return { ok: false, status: bounded.status, reason: "size" };
+    }
+    return { ok: true, status: res.status, bytes: bounded.bytes };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function fetchOidcDiscovery(env: AuthEnv): Promise<OidcDiscoveryDoc> {
@@ -164,16 +194,20 @@ async function fetchOidcDiscovery(env: AuthEnv): Promise<OidcDiscoveryDoc> {
     throw new Error("OIDC_ISSUER_URL must be an https:// origin");
   }
   const fetchFn = env.__OIDC_FETCH__ ?? fetch;
-  const res = await fetchFn(`${configuredIssuer}/.well-known/openid-configuration`, {
-    headers: { Accept: "application/json" },
-    redirect: "manual",
-  });
-  if (res.status !== 200) {
-    throw new Error(`OIDC discovery failed with HTTP ${res.status}`);
+  const res = await fetchBoundedBodyWithTimeout(
+    fetchFn,
+    `${configuredIssuer}/.well-known/openid-configuration`,
+    { headers: { Accept: "application/json" } },
+    MAX_OIDC_DOC_BYTES,
+  );
+  if (!res.ok) {
+    throw new Error(
+      res.reason === "size"
+        ? "OIDC discovery document too large"
+        : `OIDC discovery failed with HTTP ${res.status}`,
+    );
   }
-  const bounded = await readBoundedBytes(res, MAX_USERINFO_BYTES);
-  if (!bounded.ok) throw new Error("OIDC discovery document too large");
-  const doc = JSON.parse(textDecoder.decode(bounded.bytes)) as Partial<OidcDiscoveryDoc>;
+  const doc = JSON.parse(textDecoder.decode(res.bytes)) as Partial<OidcDiscoveryDoc>;
 
   // OIDC Discovery §4.3: returned issuer MUST exactly match configured issuer
   if (typeof doc.issuer !== "string" || doc.issuer !== configuredIssuer) {
@@ -248,14 +282,14 @@ async function verifyJwtWithJwks(options: {
   const alg = parsed.header.alg;
   if (alg !== "RS256" && alg !== "ES256") return null;
 
-  const jwksRes = await options.fetchFn(options.jwksUri, {
-    headers: { Accept: "application/json" },
-    redirect: "manual",
-  });
-  if (jwksRes.status !== 200) return null;
-  const bounded = await readBoundedBytes(jwksRes, 256 * 1024);
-  if (!bounded.ok) return null;
-  const jwksDoc = JSON.parse(textDecoder.decode(bounded.bytes)) as { keys?: JwkKey[] };
+  const jwksRes = await fetchBoundedBodyWithTimeout(
+    options.fetchFn,
+    options.jwksUri,
+    { headers: { Accept: "application/json" } },
+    256 * 1024,
+  );
+  if (!jwksRes.ok) return null;
+  const jwksDoc = JSON.parse(textDecoder.decode(jwksRes.bytes)) as { keys?: JwkKey[] };
   if (!Array.isArray(jwksDoc.keys) || jwksDoc.keys.length === 0) return null;
 
   const kid = typeof parsed.header.kid === "string" ? parsed.header.kid : undefined;
@@ -333,89 +367,6 @@ async function verifyJwtWithJwks(options: {
   return claims;
 }
 
-/**
- * Verifies opaque Takosumi Interface OAuth tokens (`taksrv_*`) against
- * `${OIDC_ISSUER_URL}/oauth/userinfo`, matching the exact Takosumi Accounts
- * resource-server contract (`token_use === "interface_oauth"`, exact `aud`,
- * exact `scope === "mcp.invoke"`, `workspace_id`, `capsule_id`, and positive revision).
- */
-export async function verifyTakosumiInterfaceOAuthToken(
-  request: Request,
-  token: string,
-  expectedPermission: string,
-  env: AuthEnv,
-): Promise<boolean> {
-  const issuer = env.OIDC_ISSUER_URL?.trim();
-  const workspaceId = env.APP_WORKSPACE_ID?.trim();
-  const capsuleId = env.APP_CAPSULE_ID?.trim();
-  const allowTestHttp = Boolean(env.__OIDC_FETCH__);
-  if (
-    !issuer ||
-    !isAllowedRemoteHttpsUrl(issuer, allowTestHttp) ||
-    !boundedId(workspaceId) ||
-    !boundedId(capsuleId) ||
-    !token.startsWith(INTERFACE_TOKEN_PREFIX) ||
-    token.length <= INTERFACE_TOKEN_PREFIX.length ||
-    token.length > MAX_INTERFACE_BEARER_LENGTH ||
-    token !== token.trim() ||
-    /\s/u.test(token)
-  ) {
-    return false;
-  }
-
-  const origin = getCanonicalOrigin(request, env.APP_URL);
-  const expectedAudience = `${origin}/mcp`;
-  const endpoint = new URL("/oauth/userinfo", new URL(issuer).origin);
-
-  try {
-    const fetchFn = env.__OIDC_FETCH__ ?? fetch;
-    const response = await fetchFn(endpoint, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${token}`,
-      },
-      redirect: "manual",
-    });
-    if (response.status !== 200) return false;
-    const bounded = await readBoundedBytes(response, MAX_USERINFO_BYTES);
-    if (!bounded.ok) return false;
-    const claims = JSON.parse(textDecoder.decode(bounded.bytes)) as Record<string, unknown>;
-    const evidence = claims.takosumi as Record<string, unknown> | undefined;
-    if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return false;
-
-    const scopeStr = typeof claims.scope === "string" ? claims.scope : "";
-    const scopes = scopeStr.split(/\s+/u).filter(Boolean);
-    const ownerSub = env.OIDC_OWNER_SUB?.trim();
-
-    if (
-      claims.token_use !== "interface_oauth" ||
-      !boundedId(claims.sub) ||
-      (ownerSub && claims.sub !== ownerSub) ||
-      claims.aud !== expectedAudience ||
-      !scopes.includes(expectedPermission) ||
-      evidence.workspace_id !== workspaceId ||
-      evidence.capsule_id !== capsuleId ||
-      !boundedId(evidence.interface_id) ||
-      !boundedId(evidence.interface_binding_id) ||
-      !Number.isSafeInteger(evidence.interface_resolved_revision) ||
-      (evidence.interface_resolved_revision as number) <= 0
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function extractBearerToken(request: Request): string | null {
-  const authHeader = request.headers.get("Authorization");
-  if (!authHeader) return null;
-  const match = /^Bearer\s+(.+)$/iu.exec(authHeader.trim());
-  return match && match[1] ? match[1].trim() : null;
-}
-
 export async function checkAppAuth(request: Request, env: AuthEnv): Promise<AuthCheckResult> {
   const mode = getAuthMode(env);
 
@@ -477,56 +428,85 @@ export async function checkAppAuth(request: Request, env: AuthEnv): Promise<Auth
 }
 
 /**
- * Checks MCP endpoint (/mcp) authorization:
+ * Authorizes Streamable-HTTP MCP requests using @takos-inc/edge-kit/auth:
  * 1. Standalone constant-time MCP_AUTH_TOKEN (if configured)
  * 2. Takosumi Interface OAuth opaque token (`taksrv_*`) validated via `/oauth/userinfo`
- * 3. OIDC JWKS Bearer JWT (if issuer configured and non-opaque JWT supplied)
- * 4. Explicit MCP_ALLOW_UNAUTHENTICATED === "1" (only when MCP_AUTH_TOKEN is unset)
+ * 3. OIDC JWKS Bearer JWT fallback (if issuer configured and non-opaque 3-part JWT supplied)
+ * 4. Explicit MCP_ALLOW_UNAUTHENTICATED === "1" ONLY when neither MCP_AUTH_TOKEN nor OIDC issuer is set
  */
-export async function checkMcpAuth(request: Request, env: AuthEnv): Promise<boolean> {
-  const bearer = extractBearerToken(request);
-  const configuredToken = env.MCP_AUTH_TOKEN?.trim();
+export async function authorizeMcpRequest(
+  request: Request,
+  env: AuthEnv,
+): Promise<McpAuthorizeResult> {
+  const origin = getCanonicalOrigin(request, env.APP_URL);
+  const staticToken = env.MCP_AUTH_TOKEN?.trim() || "";
+  const issuer = env.OIDC_ISSUER_URL?.trim().replace(/\/+$/u, "") || "";
+  const workspaceId = env.APP_WORKSPACE_ID?.trim() || "";
+  const capsuleId = env.APP_CAPSULE_ID?.trim() || "";
+  const ownerSub = env.OIDC_OWNER_SUB?.trim() || undefined;
+  const tokenCache =
+    env.__INTERFACE_TOKEN_CACHE__ ?? (env.__OIDC_FETCH__ ? undefined : defaultInterfaceTokenCache);
 
-  if (configuredToken && bearer && (await timingSafeEqual(bearer, configuredToken))) {
-    return true;
+  const authResult = await authenticateRequest(request, {
+    ...(staticToken ? { staticToken } : {}),
+    ...(issuer && workspaceId && capsuleId
+      ? {
+          interfaceOAuth: {
+            issuerUrl: issuer,
+            expectedAudience: `${origin}/mcp`,
+            workspaceId,
+            capsuleId,
+            requiredScope: "mcp.invoke",
+            ...(ownerSub ? { ownerSub } : {}),
+            ...(tokenCache ? { cache: tokenCache } : {}),
+            ...(env.__OIDC_FETCH__
+              ? { fetch: env.__OIDC_FETCH__, allowInsecureLocalhost: true }
+              : {}),
+          },
+        }
+      : {}),
+    allowUnauthenticated: env.MCP_ALLOW_UNAUTHENTICATED === "1" && !staticToken && !issuer,
+    realm: "mcp",
+    ...(issuer ? { resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource` } : {}),
+  });
+
+  if (authResult.ok) {
+    return authResult;
   }
 
-  const issuer = env.OIDC_ISSUER_URL?.trim();
-  if (bearer && issuer) {
-    if (bearer.startsWith(INTERFACE_TOKEN_PREFIX)) {
-      if (await verifyTakosumiInterfaceOAuthToken(request, bearer, "mcp.invoke", env)) {
-        return true;
+  // Fallback for OIDC JWKS Bearer JWTs when issuer is configured
+  const bearer = extractBearerToken(request);
+  if (
+    bearer &&
+    issuer &&
+    !bearer.startsWith(TAKOSUMI_INTERFACE_TOKEN_PREFIX) &&
+    bearer.split(".").length === 3
+  ) {
+    try {
+      const discovery = await fetchOidcDiscovery(env);
+      const expectedAudiences = [
+        `${origin}/mcp`,
+        origin,
+        ...(env.OIDC_CLIENT_ID?.trim() ? [env.OIDC_CLIENT_ID.trim()] : []),
+        ...(capsuleId ? [capsuleId] : []),
+      ];
+      const claims = await verifyJwtWithJwks({
+        token: bearer,
+        jwksUri: discovery.jwks_uri,
+        expectedIssuer: discovery.issuer,
+        expectedAudiences,
+        ownerSub,
+        fetchFn: env.__OIDC_FETCH__ ?? fetch,
+      });
+      if (claims) {
+        return { ok: true, auth: { method: "oidc_jwt", subject: String(claims.sub) } };
       }
-    } else if (bearer.split(".").length === 3) {
-      try {
-        const discovery = await fetchOidcDiscovery(env);
-        const origin = getCanonicalOrigin(request, env.APP_URL);
-        const expectedAudiences = [
-          `${origin}/mcp`,
-          origin,
-          ...(env.OIDC_CLIENT_ID?.trim() ? [env.OIDC_CLIENT_ID.trim()] : []),
-          ...(env.APP_CAPSULE_ID?.trim() ? [env.APP_CAPSULE_ID.trim()] : []),
-        ];
-        const claims = await verifyJwtWithJwks({
-          token: bearer,
-          jwksUri: discovery.jwks_uri,
-          expectedIssuer: discovery.issuer,
-          expectedAudiences,
-          ownerSub: env.OIDC_OWNER_SUB?.trim() || undefined,
-          fetchFn: env.__OIDC_FETCH__ ?? fetch,
-        });
-        if (claims) return true;
-      } catch {
-        // Fall through to unauthorized
-      }
+    } catch {
+      // Fall through to fail-closed 401 challenge from authenticateRequest
     }
   }
 
-  if (env.MCP_ALLOW_UNAUTHENTICATED === "1" && !configuredToken) {
-    return true;
-  }
-
-  return false;
+  return authResult;
 }
 
 /**
@@ -549,12 +529,17 @@ export function handleProtectedResourceMetadata(
     return jsonResponse({ error: "OAuth authorization server is not configured" }, 404);
   }
   const origin = getCanonicalOrigin(request, env.APP_URL);
-  return jsonResponse({
-    resource: `${origin}/mcp`,
-    authorization_servers: [issuer],
-    scopes_supported: ["mcp.invoke"],
-    bearer_methods_supported: ["header"],
-  });
+  try {
+    return createProtectedResourceMetadataResponse({
+      resource: `${origin}/mcp`,
+      authorizationServers: [issuer],
+      scopesSupported: ["mcp.invoke"],
+      bearerMethodsSupported: ["header"],
+      allowInsecureLocalhost: Boolean(env.__OIDC_FETCH__),
+    });
+  } catch {
+    return jsonResponse({ error: "Invalid OAuth authorization server configuration" }, 500);
+  }
 }
 
 export async function handleAuthRoute(
@@ -611,7 +596,7 @@ export async function handleAuthRoute(
       authUrl.searchParams.set("code_challenge", codeChallenge);
       authUrl.searchParams.set("code_challenge_method", "S256");
 
-      return applySecurityHeaders(
+      return withSecurityHeaders(
         new Response(null, {
           status: 302,
           headers: {
@@ -686,18 +671,28 @@ export async function handleAuthRoute(
       }
 
       const fetchFn = env.__OIDC_FETCH__ ?? fetch;
-      const tokenRes = await fetchFn(discovery.token_endpoint, {
-        method: "POST",
-        headers: tokenHeaders,
-        body: form.toString(),
-        redirect: "manual",
-      });
-      if (tokenRes.status !== 200) {
-        return jsonResponse({ error: "OIDC token exchange failed" }, 401);
+      const tokenRes = await fetchBoundedBodyWithTimeout(
+        fetchFn,
+        discovery.token_endpoint,
+        {
+          method: "POST",
+          headers: tokenHeaders,
+          body: form.toString(),
+        },
+        MAX_OIDC_DOC_BYTES,
+      );
+      if (!tokenRes.ok) {
+        return jsonResponse(
+          {
+            error:
+              tokenRes.reason === "size"
+                ? "OIDC token response too large"
+                : "OIDC token exchange failed",
+          },
+          tokenRes.reason === "size" ? 502 : 401,
+        );
       }
-      const tokenBounded = await readBoundedBytes(tokenRes, MAX_USERINFO_BYTES);
-      if (!tokenBounded.ok) return jsonResponse({ error: "OIDC token response too large" }, 502);
-      const tokenJson = JSON.parse(textDecoder.decode(tokenBounded.bytes)) as {
+      const tokenJson = JSON.parse(textDecoder.decode(tokenRes.bytes)) as {
         id_token?: string;
       };
       if (typeof tokenJson.id_token !== "string" || !tokenJson.id_token) {
@@ -752,7 +747,7 @@ export async function handleAuthRoute(
           secure: isHttps,
         }),
       );
-      return applySecurityHeaders(new Response(null, { status: 302, headers }));
+      return withSecurityHeaders(new Response(null, { status: 302, headers }));
     } catch (err) {
       return jsonResponse(
         { error: err instanceof Error ? err.message : "OIDC callback failed" },
@@ -769,7 +764,7 @@ export async function handleAuthRoute(
     if (!configuredToken) {
       return jsonResponse({ error: "Access token sign-in is not configured" }, 400);
     }
-    const body = await readBoundedJson<{ token?: unknown }>(request, 16 * 1024);
+    const body = await readBoundedJsonObject<{ token?: unknown }>(request, 16 * 1024);
     if (!body.ok) return jsonResponse({ error: body.error }, body.status);
     const provided = typeof body.data.token === "string" ? body.data.token.trim() : "";
     if (!provided || !(await timingSafeEqual(provided, configuredToken))) {

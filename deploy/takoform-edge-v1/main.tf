@@ -211,6 +211,11 @@ resource "edge_worker_version" "app" {
     }
 
     precondition {
+      condition     = !(var.mcp_allow_unauthenticated && local.accounts_issuer_url != "")
+      error_message = "mcp_allow_unauthenticated = true cannot be combined with takosumi_accounts_issuer_url."
+    }
+
+    precondition {
       condition     = local.redirect_uri == "" || var.app_url == "" || local.redirect_uri == "${var.app_url}/api/auth/callback"
       error_message = "takosumi_accounts_redirect_uri must equal <app_url>/api/auth/callback when app_url is set."
     }
