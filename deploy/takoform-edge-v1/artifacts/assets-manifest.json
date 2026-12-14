@@ -1,0 +1,28 @@
+{
+  "files": [
+    {
+      "path": "app.js",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-links/94cb3355c7fb2746ca8a924bbef473ca939dff20/deploy/takoform-edge-v1/artifacts/assets/app.js",
+      "sha256": "861deb37da67eeb77dc874bcf9f213a3bb4fb488b2d49defbb02c276858863d7",
+      "mediaType": "application/javascript"
+    },
+    {
+      "path": "icon.svg",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-links/94cb3355c7fb2746ca8a924bbef473ca939dff20/deploy/takoform-edge-v1/artifacts/assets/icon.svg",
+      "sha256": "6cad09a6db0d570f5b03a75c79011639c16cd5068ec01d916c209794059825b5",
+      "mediaType": "image/svg+xml"
+    },
+    {
+      "path": "index.html",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-links/94cb3355c7fb2746ca8a924bbef473ca939dff20/deploy/takoform-edge-v1/artifacts/assets/index.html",
+      "sha256": "88590c63c8103a9dda650c2cf4efe04ee7709ee3c500c85996f76e1be0cfda7e",
+      "mediaType": "text/html"
+    },
+    {
+      "path": "styles.css",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-links/94cb3355c7fb2746ca8a924bbef473ca939dff20/deploy/takoform-edge-v1/artifacts/assets/styles.css",
+      "sha256": "ac41301ef3319f67b2fd9533790a23dfe8809ff03e70120751b11fa4c525358f",
+      "mediaType": "text/css"
+    }
+  ]
+}
