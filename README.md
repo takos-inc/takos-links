@@ -13,7 +13,7 @@ Self-hostable, pure-edge bookmarks, read-later queue, and branded short URL serv
 
 ## MCP Tools (`/mcp`)
 
-Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via write-only `private_inputs_wo` unless `mcp_allow_unauthenticated = true`) or a Takosumi Interface OAuth Bearer JWT.
+Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via write-only `private_inputs_wo` unless `mcp_allow_unauthenticated = true`), a Takosumi Interface OAuth opaque token (`taksrv_*` verified via `/oauth/userinfo`), or an OIDC Bearer JWT. Supports MCP protocol revisions `2025-11-25` and `2025-06-18`.
 
 | Tool | Description |
 | --- | --- |
@@ -28,7 +28,7 @@ Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via w
 
 - Public `/s/:slug` redirects remain publicly accessible so shared short links always resolve.
 - UI and `/api/*` support Takosumi Accounts OIDC PKCE, standalone `app_access_token`, or `allow_unauthenticated_access = true` (default only when neither OIDC nor `app_access_token` is configured).
-- `/mcp` is always authenticated by default via an auto-generated 32-byte `MCP_AUTH_TOKEN` (or OIDC OAuth) unless `mcp_allow_unauthenticated = true`.
+- `/mcp` is always authenticated by default via an auto-generated 32-byte `MCP_AUTH_TOKEN` (or Takosumi Interface OAuth / OIDC) unless `mcp_allow_unauthenticated = true` (standalone mode only; cannot be combined with `takosumi_accounts_issuer_url`).
 
 ## Deploy with OpenTofu (Takoform Edge v1)
 

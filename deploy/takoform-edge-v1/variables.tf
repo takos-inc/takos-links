@@ -206,7 +206,7 @@ variable "allow_unauthenticated_access" {
 }
 
 variable "mcp_allow_unauthenticated" {
-  description = "Serve /mcp without authentication (local/private testing only). Disabled by default."
+  description = "Serve /mcp without authentication (local/private standalone testing only; cannot be combined with takosumi_accounts_issuer_url). Disabled by default."
   type        = bool
   default     = false
   nullable    = false

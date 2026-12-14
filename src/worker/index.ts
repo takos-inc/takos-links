@@ -3,6 +3,13 @@
  */
 
 import {
+  getCanonicalOrigin,
+  jsonResponse,
+  safeDecodePathParam,
+  withSecurityHeaders,
+} from "@takos-inc/edge-kit/http";
+import { createMcpHandler, toolJson, type McpToolDefinition } from "@takos-inc/edge-kit/mcp";
+import {
   exportBookmarksAsNetscapeHtml,
   normalizeStatus,
   parseNetscapeHtmlBookmarks,
@@ -11,7 +18,12 @@ import {
   type ImportedBookmarkItem,
   type ImportedShortLinkItem,
 } from "../shared/url";
-import { checkAppAuth, handleAuthRoute, handleProtectedResourceMetadata } from "./auth";
+import {
+  authorizeMcpRequest,
+  checkAppAuth,
+  handleAuthRoute,
+  handleProtectedResourceMetadata,
+} from "./auth";
 import {
   createShortLink,
   deleteBookmark,
@@ -27,16 +39,10 @@ import {
   saveBookmark,
   searchBookmarks,
 } from "./db";
-import { handleMcpRequest, type McpToolDefinition } from "./mcp";
-import {
-  applySecurityHeaders,
-  getCanonicalOrigin,
-  jsonResponse,
-  readBoundedJson,
-  safeDecodePathParam,
-  verifySameOriginCsrf,
-} from "./security";
+import { readBoundedJsonObject, verifySameOriginCsrf } from "./security";
 import type { ExecutionContextLike, LinksEnv } from "./types";
+
+const APP_VERSION = "0.2.0";
 
 const SPA_SHELL_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -75,7 +81,8 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
           },
           short_slug: {
             type: "string",
-            description: "Optional branded short URL slug to create atomically alongside the bookmark.",
+            description:
+              "Optional branded short URL slug to create atomically alongside the bookmark.",
           },
         },
         required: ["url"],
@@ -89,12 +96,12 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
           status: args.status ? normalizeStatus(args.status) : undefined,
           short_slug: args.short_slug as string | undefined,
         });
-        return {
+        return toolJson({
           bookmark: res.bookmark,
           short_link: res.short_link
             ? { ...res.short_link, short_url: `${origin}/s/${res.short_link.slug}` }
             : null,
-        };
+        });
       },
     },
     {
@@ -118,13 +125,15 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
         required: ["query"],
       },
       handler: async (args) => {
-        return searchBookmarks(env.DB, {
-          query: args.query as string,
-          tag: args.tag as string | undefined,
-          status: args.status as BookmarkStatus | undefined,
-          limit: args.limit as number | undefined,
-          offset: args.offset as number | undefined,
-        });
+        return toolJson(
+          await searchBookmarks(env.DB, {
+            query: args.query as string,
+            tag: args.tag as string | undefined,
+            status: args.status as BookmarkStatus | undefined,
+            limit: args.limit as number | undefined,
+            offset: args.offset as number | undefined,
+          }),
+        );
       },
     },
     {
@@ -146,12 +155,14 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
         },
       },
       handler: async (args) => {
-        return listBookmarks(env.DB, {
-          tag: args.tag as string | undefined,
-          status: args.status as BookmarkStatus | undefined,
-          limit: args.limit as number | undefined,
-          offset: args.offset as number | undefined,
-        });
+        return toolJson(
+          await listBookmarks(env.DB, {
+            tag: args.tag as string | undefined,
+            status: args.status as BookmarkStatus | undefined,
+            limit: args.limit as number | undefined,
+            offset: args.offset as number | undefined,
+          }),
+        );
       },
     },
     {
@@ -162,7 +173,11 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
         type: "object",
         additionalProperties: false,
         properties: {
-          target_url: { type: "string", minLength: 1, description: "Destination http:// or https:// URL." },
+          target_url: {
+            type: "string",
+            minLength: 1,
+            description: "Destination http:// or https:// URL.",
+          },
           slug: { type: "string", description: "Optional custom slug (auto-generated if omitted)." },
           title: { type: "string", description: "Optional label/title." },
           bookmark_id: { type: "string", description: "Optional associated bookmark ID." },
@@ -176,7 +191,7 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
           title: args.title as string | undefined,
           bookmark_id: args.bookmark_id as string | undefined,
         });
-        return { ...link, short_url: `${origin}/s/${link.slug}` };
+        return toolJson({ ...link, short_url: `${origin}/s/${link.slug}` });
       },
     },
     {
@@ -195,7 +210,7 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
         const slug = args.slug as string;
         const link = await getShortLink(env.DB, slug);
         if (!link) throw new Error(`Short link not found: ${slug}`);
-        return { ...link, short_url: `${origin}/s/${link.slug}` };
+        return toolJson({ ...link, short_url: `${origin}/s/${link.slug}` });
       },
     },
     {
@@ -214,7 +229,7 @@ function buildMcpTools(env: LinksEnv): McpToolDefinition[] {
         const id = args.id as string;
         const deleted = await deleteBookmark(env.DB, id);
         if (!deleted) throw new Error(`Bookmark not found: ${id}`);
-        return { deleted: true, id: deleted.id };
+        return toolJson({ deleted: true, id: deleted.id });
       },
     },
   ];
@@ -229,7 +244,7 @@ export async function handleFetch(
   const path = url.pathname;
 
   if (path === "/healthz" && request.method === "GET") {
-    return jsonResponse({ ok: true, service: "takos-links", version: "0.1.0" });
+    return jsonResponse({ ok: true, service: "takos-links", version: APP_VERSION });
   }
 
   const prm = handleProtectedResourceMetadata(request, url, env);
@@ -238,8 +253,9 @@ export async function handleFetch(
   // Public branded short URL redirect (/s/:slug)
   const shortMatch = /^\/s\/([^/]+)$/u.exec(path);
   if (shortMatch && (request.method === "GET" || request.method === "HEAD")) {
-    const slug = safeDecodePathParam(shortMatch[1]!);
-    if (slug === null) return jsonResponse({ error: "Malformed slug encoding" }, 400);
+    const decoded = safeDecodePathParam(shortMatch[1]!);
+    if (!decoded.ok) return jsonResponse({ error: "Malformed slug encoding" }, 400);
+    const slug = decoded.value;
     const link =
       request.method === "GET"
         ? await recordShortLinkClick(env.DB, slug)
@@ -251,7 +267,7 @@ export async function handleFetch(
     if (!safeTarget) {
       return jsonResponse({ error: "Stored redirect target rejected by security policy" }, 400);
     }
-    return applySecurityHeaders(
+    return withSecurityHeaders(
       new Response(null, {
         status: 302,
         headers: {
@@ -262,13 +278,16 @@ export async function handleFetch(
     );
   }
 
-  // Streamable-HTTP MCP endpoint
+  // Streamable-HTTP MCP endpoint (2025-11-25 via @takos-inc/edge-kit/mcp)
   if (path === "/mcp") {
-    return handleMcpRequest(request, env, {
-      serverName: "takos-links",
-      serverVersion: "0.1.0",
+    const handleMcp = createMcpHandler({
+      serverInfo: { name: "takos-links", version: APP_VERSION },
+      ...(env.APP_URL ? { canonicalAppUrl: env.APP_URL } : {}),
+      validationErrorMode: "tool-error",
+      authorize: (req) => authorizeMcpRequest(req, env),
       tools: buildMcpTools(env),
     });
+    return handleMcp(request);
   }
 
   // Auth routes
@@ -308,8 +327,12 @@ export async function handleFetch(
         statusRaw === "unread" || statusRaw === "read" || statusRaw === "archived"
           ? statusRaw
           : undefined;
-      const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
-      const offset = url.searchParams.get("offset") ? Number(url.searchParams.get("offset")) : undefined;
+      const limit = url.searchParams.get("limit")
+        ? Number(url.searchParams.get("limit"))
+        : undefined;
+      const offset = url.searchParams.get("offset")
+        ? Number(url.searchParams.get("offset"))
+        : undefined;
 
       if (q) {
         return jsonResponse(await searchBookmarks(env.DB, { query: q, tag, status, limit, offset }));
@@ -318,7 +341,7 @@ export async function handleFetch(
     }
 
     if (path === "/api/bookmarks" && request.method === "POST") {
-      const parsed = await readBoundedJson<{
+      const parsed = await readBoundedJsonObject<{
         url?: unknown;
         title?: unknown;
         notes?: unknown;
@@ -359,8 +382,9 @@ export async function handleFetch(
 
     const bmMatch = /^\/api\/bookmarks\/([^/]+)$/u.exec(path);
     if (bmMatch) {
-      const id = safeDecodePathParam(bmMatch[1]!);
-      if (id === null) return jsonResponse({ error: "Malformed bookmark ID" }, 400);
+      const decoded = safeDecodePathParam(bmMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed bookmark ID" }, 400);
+      const id = decoded.value;
 
       if (request.method === "GET") {
         const bm = await getBookmarkById(env.DB, id);
@@ -371,7 +395,7 @@ export async function handleFetch(
       if (request.method === "PUT" || request.method === "PATCH") {
         const existing = await getBookmarkById(env.DB, id);
         if (!existing) return jsonResponse({ error: "Bookmark not found" }, 404);
-        const parsed = await readBoundedJson<{
+        const parsed = await readBoundedJsonObject<{
           url?: unknown;
           title?: unknown;
           notes?: unknown;
@@ -410,8 +434,12 @@ export async function handleFetch(
     }
 
     if (path === "/api/short-links" && request.method === "GET") {
-      const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
-      const offset = url.searchParams.get("offset") ? Number(url.searchParams.get("offset")) : undefined;
+      const limit = url.searchParams.get("limit")
+        ? Number(url.searchParams.get("limit"))
+        : undefined;
+      const offset = url.searchParams.get("offset")
+        ? Number(url.searchParams.get("offset"))
+        : undefined;
       const listed = await listShortLinks(env.DB, { limit, offset });
       return jsonResponse({
         ...listed,
@@ -420,7 +448,7 @@ export async function handleFetch(
     }
 
     if (path === "/api/short-links" && request.method === "POST") {
-      const parsed = await readBoundedJson<{
+      const parsed = await readBoundedJsonObject<{
         target_url?: unknown;
         slug?: unknown;
         title?: unknown;
@@ -446,18 +474,18 @@ export async function handleFetch(
 
     const statsMatch = /^\/api\/short-links\/([^/]+)\/stats$/u.exec(path);
     if (statsMatch && request.method === "GET") {
-      const slug = safeDecodePathParam(statsMatch[1]!);
-      if (slug === null) return jsonResponse({ error: "Malformed slug" }, 400);
-      const link = await getShortLink(env.DB, slug);
+      const decoded = safeDecodePathParam(statsMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed slug" }, 400);
+      const link = await getShortLink(env.DB, decoded.value);
       if (!link) return jsonResponse({ error: "Short link not found" }, 404);
       return jsonResponse({ ...link, short_url: `${origin}/s/${link.slug}` });
     }
 
     const linkMatch = /^\/api\/short-links\/([^/]+)$/u.exec(path);
     if (linkMatch && request.method === "DELETE") {
-      const slug = safeDecodePathParam(linkMatch[1]!);
-      if (slug === null) return jsonResponse({ error: "Malformed slug" }, 400);
-      const deleted = await deleteShortLink(env.DB, slug);
+      const decoded = safeDecodePathParam(linkMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed slug" }, 400);
+      const deleted = await deleteShortLink(env.DB, decoded.value);
       if (!deleted) return jsonResponse({ error: "Short link not found" }, 404);
       return jsonResponse({ deleted: true, slug: deleted.slug });
     }
@@ -468,7 +496,7 @@ export async function handleFetch(
 
       if (format === "netscape" || format === "html") {
         const html = exportBookmarksAsNetscapeHtml(exported.bookmarks);
-        return applySecurityHeaders(
+        return withSecurityHeaders(
           new Response(html, {
             status: 200,
             headers: {
@@ -495,7 +523,7 @@ export async function handleFetch(
     }
 
     if (path === "/api/import" && request.method === "POST") {
-      const parsed = await readBoundedJson<{
+      const parsed = await readBoundedJsonObject<{
         format?: unknown;
         html?: unknown;
         bookmarks?: unknown;
@@ -553,8 +581,11 @@ export async function handleFetch(
   }
 
   // Serve UI shell directly with guaranteed strict CSP headers
-  if ((path === "/" || path === "/index.html") && (request.method === "GET" || request.method === "HEAD")) {
-    return applySecurityHeaders(
+  if (
+    (path === "/" || path === "/index.html") &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    return withSecurityHeaders(
       new Response(request.method === "HEAD" ? null : SPA_SHELL_HTML, {
         status: 200,
         headers: {
@@ -568,10 +599,10 @@ export async function handleFetch(
   // Exact static assets (app.js, styles.css, icon.svg)
   if (env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);
-    return applySecurityHeaders(assetRes);
+    return withSecurityHeaders(assetRes);
   }
 
-  return applySecurityHeaders(new Response("Not Found", { status: 404 }));
+  return withSecurityHeaders(new Response("Not Found", { status: 404 }));
 }
 
 export default {

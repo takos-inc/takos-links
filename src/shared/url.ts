@@ -62,20 +62,29 @@ export function generateRandomSlug(length = 7): string {
   return out;
 }
 
+export function truncateUtf16(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) return value;
+  const sliced = value.slice(0, maxUnits);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? sliced.slice(0, -1) : sliced;
+}
+
 export function normalizeTags(tags: unknown): string[] {
   if (!Array.isArray(tags)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of tags) {
     if (typeof item !== "string") continue;
-    const tag = item
-      .normalize("NFKC")
-      .trim()
-      .toLowerCase()
-      .replace(/^#+/u, "")
-      .replace(/[^\p{L}\p{N}_-]+/gu, "-")
-      .replace(/^-+|-+$/gu, "")
-      .slice(0, 48);
+    const tag = truncateUtf16(
+      item
+        .normalize("NFKC")
+        .trim()
+        .toLowerCase()
+        .replace(/^#+/u, "")
+        .replace(/[^\p{L}\p{N}_-]+/gu, "-")
+        .replace(/^-+|-+$/gu, ""),
+      48,
+    );
     if (!tag || seen.has(tag)) continue;
     seen.add(tag);
     out.push(tag);
@@ -93,9 +102,9 @@ export function deriveTitleFromUrl(href: string): string {
   try {
     const parsed = new URL(href);
     const pathPart = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
-    return `${parsed.hostname}${pathPart}`.slice(0, 180);
+    return truncateUtf16(`${parsed.hostname}${pathPart}`, 180);
   } catch {
-    return href.slice(0, 180);
+    return truncateUtf16(href, 180);
   }
 }
 

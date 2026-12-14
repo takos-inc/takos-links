@@ -1,6 +1,6 @@
 /**
  * Transactional SQLite repository layer for Takos Links (bookmarks + branded short URLs).
- * Supports BOTH Takoform Edge SQLiteDatabase/1.0.0 and Cloudflare D1 via wrapSqlDb().
+ * Supports BOTH Takoform Edge SQLiteDatabase/1.0.0 and Cloudflare D1 via createEdgeSqliteClient().
  */
 
 import {
@@ -8,13 +8,19 @@ import {
   generateRandomSlug,
   normalizeStatus,
   normalizeTags,
+  truncateUtf16,
   validateHttpUrl,
   validateShortSlug,
   type BookmarkStatus,
   type ImportedBookmarkItem,
   type ImportedShortLinkItem,
 } from "../shared/url";
-import { wrapSqlDb, type AnySQLiteBinding, type EdgeSqlValue, type SqlStatement } from "./sqlite";
+import {
+  createEdgeSqliteClient,
+  type AnySqliteBinding,
+  type EdgeSqlValue,
+  type SqlStatement,
+} from "@takos-inc/edge-kit/sqlite";
 
 export interface ShortLinkRecord {
   slug: string;
@@ -160,10 +166,10 @@ const BOOKMARK_SELECT_SQL = `
 `;
 
 export async function getBookmarkById(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   id: string,
 ): Promise<BookmarkRecord | null> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const row = await db.queryFirst<RawBookmarkRow>(
     `${BOOKMARK_SELECT_SQL} WHERE b.id = ? LIMIT 1`,
     [id.trim()],
@@ -176,7 +182,7 @@ export async function getBookmarkById(
  * inside a single SQLite transaction so a duplicate short_slug never leaves a partial bookmark.
  */
 export async function saveBookmark(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   input: {
     id?: string;
     url: string;
@@ -187,7 +193,7 @@ export async function saveBookmark(
     short_slug?: string;
   },
 ): Promise<{ bookmark: BookmarkRecord; short_link: ShortLinkRecord | null; created: boolean }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const validUrl = validateHttpUrl(input.url);
   if (!validUrl) {
     throw new Error("Invalid URL: only http:// and https:// URLs without credentials are allowed");
@@ -203,8 +209,8 @@ export async function saveBookmark(
     }
   }
 
-  const title = (input.title?.trim() || deriveTitleFromUrl(validUrl)).slice(0, 240);
-  const notes = (input.notes ?? "").slice(0, 64 * 1024);
+  const title = truncateUtf16(input.title?.trim() || deriveTitleFromUrl(validUrl), 240);
+  const notes = truncateUtf16(input.notes ?? "", 64 * 1024);
   const tags = normalizeTags(input.tags ?? []);
   const status = normalizeStatus(input.status);
   const now = new Date().toISOString();
@@ -272,7 +278,7 @@ export async function saveBookmark(
  * supports resumable pagination via offset/batchSize, and preserves bookmark-to-short-link links.
  */
 export async function importBookmarksBatch(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   bookmarks: readonly ImportedBookmarkItem[],
   shortLinks: readonly ImportedShortLinkItem[] = [],
   options: { offset?: number; batchSize?: number } = {},
@@ -284,7 +290,7 @@ export async function importBookmarksBatch(
   next_offset: number | null;
   errors: string[];
 }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const startOffset = clampOffset(options.offset);
   const maxPerInvocation = Math.max(1, Math.min(300, Math.floor(options.batchSize ?? 200)));
   const slice = bookmarks.slice(startOffset, startOffset + maxPerInvocation);
@@ -312,7 +318,9 @@ export async function importBookmarksBatch(
     const validUrl = validateHttpUrl(item.url);
     if (!validUrl) {
       skipped += 1;
-      if (errors.length < 15) errors.push(`Invalid URL skipped: ${item.url.slice(0, 80)}`);
+      if (errors.length < 15) {
+        errors.push(`Invalid URL skipped: ${truncateUtf16(item.url, 80)}`);
+      }
       continue;
     }
     const id = crypto.randomUUID();
@@ -321,8 +329,8 @@ export async function importBookmarksBatch(
       id,
       oldId: item.id,
       url: validUrl,
-      title: (item.title?.trim() || deriveTitleFromUrl(validUrl)).slice(0, 240),
-      notes: (item.notes ?? "").slice(0, 64 * 1024),
+      title: truncateUtf16(item.title?.trim() || deriveTitleFromUrl(validUrl), 240),
+      notes: truncateUtf16(item.notes ?? "", 64 * 1024),
       tags: normalizeTags(item.tags ?? []),
       status: normalizeStatus(item.status),
     });
@@ -355,24 +363,45 @@ export async function importBookmarksBatch(
     imported += chunk.length;
   }
 
-  // Import short links (only when on the final/single slice or explicitly provided)
+  // Import short links associated with bookmarks in THIS slice immediately (preserving bookmark_id
+  // across paginated imports), plus any standalone/unmatched short links on the final slice.
   let shortLinksImported = 0;
-  if (shortLinks.length > 0 && !truncated) {
-    const validShorts: { slug: string; targetUrl: string; title: string; bookmarkId: string | null }[] =
-      [];
+  if (shortLinks.length > 0) {
+    const allKnownBookmarkIds = new Set<string>();
+    for (const item of bookmarks) {
+      if (item.id) allKnownBookmarkIds.add(item.id);
+    }
+
+    const validShorts: {
+      slug: string;
+      targetUrl: string;
+      title: string;
+      bookmarkId: string | null;
+    }[] = [];
+
     for (const sl of shortLinks) {
+      const linkedInCurrentSlice = Boolean(sl.bookmark_id && idMap.has(sl.bookmark_id));
+      const linkedToOtherSlice = Boolean(
+        sl.bookmark_id && allKnownBookmarkIds.has(sl.bookmark_id) && !idMap.has(sl.bookmark_id),
+      );
+      if (!linkedInCurrentSlice && (truncated || linkedToOtherSlice)) {
+        continue;
+      }
+
       const slug = validateShortSlug(sl.slug);
       const targetUrl = validateHttpUrl(sl.target_url);
       if (!slug || !targetUrl) {
         skipped += 1;
-        if (errors.length < 15) errors.push(`Invalid short link skipped: ${sl.slug}`);
+        if (errors.length < 15) {
+          errors.push(`Invalid short link skipped: ${truncateUtf16(sl.slug, 80)}`);
+        }
         continue;
       }
       const mappedBmId = sl.bookmark_id ? (idMap.get(sl.bookmark_id) ?? null) : null;
       validShorts.push({
         slug,
         targetUrl,
-        title: (sl.title?.trim() || deriveTitleFromUrl(targetUrl)).slice(0, 240),
+        title: truncateUtf16(sl.title?.trim() || deriveTitleFromUrl(targetUrl), 240),
         bookmarkId: mappedBmId,
       });
     }
@@ -402,11 +431,14 @@ export async function importBookmarksBatch(
   };
 }
 
+// Safe internal fetch batch size: 20 bookmarks * <= 192 KiB max UTF-8 notes stays safely under Edge/D1 8 MiB envelope cap.
+const BOOKMARK_QUERY_CHUNK_SIZE = 20;
+
 export async function listBookmarks(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   options: { tag?: string; status?: BookmarkStatus; limit?: number; offset?: number } = {},
 ): Promise<{ bookmarks: BookmarkRecord[]; total: number; limit: number; offset: number }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const limit = clampLimit(options.limit, 50, 90);
   const offset = clampOffset(options.offset);
   const tag = options.tag ? normalizeTags([options.tag])[0] : undefined;
@@ -430,25 +462,36 @@ export async function listBookmarks(
     `SELECT COUNT(*) AS cnt FROM bookmarks b ${whereSql}`,
     params,
   );
+  const total = Number(countRow?.cnt ?? 0);
 
-  const rows = await db.query<RawBookmarkRow>(
-    `${BOOKMARK_SELECT_SQL}
-     ${whereSql}
-     ORDER BY b.updated_at DESC
-     LIMIT ? OFFSET ?`,
-    [...params, limit, offset],
-  );
+  const rows: RawBookmarkRow[] = [];
+  let remaining = Math.min(limit, Math.max(0, total - offset));
+  let curOffset = offset;
+  while (remaining > 0) {
+    const chunkSize = Math.min(BOOKMARK_QUERY_CHUNK_SIZE, remaining);
+    const chunk = await db.query<RawBookmarkRow>(
+      `${BOOKMARK_SELECT_SQL}
+       ${whereSql}
+       ORDER BY b.updated_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, chunkSize, curOffset],
+    );
+    rows.push(...chunk);
+    if (chunk.length < chunkSize) break;
+    curOffset += chunk.length;
+    remaining -= chunk.length;
+  }
 
   return {
     bookmarks: rows.map(rowToBookmark),
-    total: Number(countRow?.cnt ?? 0),
+    total,
     limit,
     offset,
   };
 }
 
 export async function searchBookmarks(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   options: { query: string; tag?: string; status?: BookmarkStatus; limit?: number; offset?: number },
 ): Promise<{
   bookmarks: BookmarkRecord[];
@@ -457,7 +500,7 @@ export async function searchBookmarks(
   offset: number;
   query: string;
 }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const limit = clampLimit(options.limit, 25, 90);
   const offset = clampOffset(options.offset);
   const ftsQuery = buildSafeFtsQuery(options.query);
@@ -490,36 +533,47 @@ export async function searchBookmarks(
      ${extraSql}`,
     baseParams,
   );
+  const total = Number(countRow?.cnt ?? 0);
 
-  const rows = await db.query<RawBookmarkRow>(
-    `SELECT b.id, b.url, b.title, b.notes, b.tags_json, b.status, b.created_at, b.updated_at,
-            (SELECT s.slug FROM short_links s WHERE s.bookmark_id = b.id ORDER BY s.created_at DESC LIMIT 1) AS short_slug,
-            (SELECT COALESCE(SUM(s.click_count), 0) FROM short_links s WHERE s.bookmark_id = b.id) AS click_count
-     FROM bookmarks_fts f
-     JOIN bookmarks b ON b.id = f.bookmark_id
-     WHERE bookmarks_fts MATCH ?
-     ${extraSql}
-     ORDER BY bm25(bookmarks_fts), b.updated_at DESC
-     LIMIT ? OFFSET ?`,
-    [...baseParams, limit, offset],
-  );
+  const rows: RawBookmarkRow[] = [];
+  let remaining = Math.min(limit, Math.max(0, total - offset));
+  let curOffset = offset;
+  while (remaining > 0) {
+    const chunkSize = Math.min(BOOKMARK_QUERY_CHUNK_SIZE, remaining);
+    const chunk = await db.query<RawBookmarkRow>(
+      `SELECT b.id, b.url, b.title, b.notes, b.tags_json, b.status, b.created_at, b.updated_at,
+              (SELECT s.slug FROM short_links s WHERE s.bookmark_id = b.id ORDER BY s.created_at DESC LIMIT 1) AS short_slug,
+              (SELECT COALESCE(SUM(s.click_count), 0) FROM short_links s WHERE s.bookmark_id = b.id) AS click_count
+       FROM bookmarks_fts f
+       JOIN bookmarks b ON b.id = f.bookmark_id
+       WHERE bookmarks_fts MATCH ?
+       ${extraSql}
+       ORDER BY bm25(bookmarks_fts), b.updated_at DESC
+       LIMIT ? OFFSET ?`,
+      [...baseParams, chunkSize, curOffset],
+    );
+    rows.push(...chunk);
+    if (chunk.length < chunkSize) break;
+    curOffset += chunk.length;
+    remaining -= chunk.length;
+  }
 
   return {
     query: options.query,
     bookmarks: rows.map(rowToBookmark),
-    total: Number(countRow?.cnt ?? 0),
+    total,
     limit,
     offset,
   };
 }
 
 export async function deleteBookmark(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   id: string,
 ): Promise<BookmarkRecord | null> {
   const existing = await getBookmarkById(binding, id);
   if (!existing) return null;
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   await db.transaction([
     { sql: "DELETE FROM bookmarks_fts WHERE bookmark_id = ?", params: [existing.id] },
     { sql: "DELETE FROM bookmark_tags WHERE bookmark_id = ?", params: [existing.id] },
@@ -529,9 +583,9 @@ export async function deleteBookmark(
 }
 
 export async function listTags(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
 ): Promise<{ tag: string; count: number }[]> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const rows = await db.query<{ tag: string; count: number }>(
     `SELECT tag, COUNT(*) AS count
      FROM bookmark_tags
@@ -543,7 +597,7 @@ export async function listTags(
 }
 
 export async function createShortLink(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   input: {
     target_url: string;
     slug?: string;
@@ -551,7 +605,7 @@ export async function createShortLink(
     bookmark_id?: string | null;
   },
 ): Promise<ShortLinkRecord> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const validUrl = validateHttpUrl(input.target_url);
   if (!validUrl) {
     throw new Error(
@@ -591,7 +645,7 @@ export async function createShortLink(
   }
 
   const now = new Date().toISOString();
-  const title = (input.title?.trim() || deriveTitleFromUrl(validUrl)).slice(0, 240);
+  const title = truncateUtf16(input.title?.trim() || deriveTitleFromUrl(validUrl), 240);
 
   try {
     await db.execute(
@@ -619,12 +673,12 @@ export async function createShortLink(
 }
 
 export async function getShortLink(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   slug: string,
 ): Promise<ShortLinkRecord | null> {
   const valid = validateShortSlug(slug);
   if (!valid) return null;
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const row = await db.queryFirst<RawShortLinkRow>(
     `SELECT slug, target_url, title, bookmark_id, click_count, last_clicked_at, created_at, updated_at
      FROM short_links
@@ -636,12 +690,12 @@ export async function getShortLink(
 }
 
 export async function recordShortLinkClick(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   slug: string,
 ): Promise<ShortLinkRecord | null> {
   const valid = validateShortSlug(slug);
   if (!valid) return null;
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const now = new Date().toISOString();
   // Route UPDATE ... RETURNING through execute() so Edge SQLite commits (query() is rollback-only!)
   const res = await db.execute<RawShortLinkRow>(
@@ -656,10 +710,10 @@ export async function recordShortLinkClick(
 }
 
 export async function listShortLinks(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   options: { limit?: number; offset?: number } = {},
 ): Promise<{ short_links: ShortLinkRecord[]; total: number; limit: number; offset: number }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const limit = clampLimit(options.limit, 50, 90);
   const offset = clampOffset(options.offset);
   const countRow = await db.queryFirst<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM short_links");
@@ -679,56 +733,58 @@ export async function listShortLinks(
 }
 
 export async function deleteShortLink(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   slug: string,
 ): Promise<ShortLinkRecord | null> {
   const existing = await getShortLink(binding, slug);
   if (!existing) return null;
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   await db.execute("DELETE FROM short_links WHERE slug = ?", [existing.slug]);
   return existing;
 }
 
 export async function exportAllRecords(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   options: { maxRecords?: number } = {},
 ): Promise<{
   bookmarks: BookmarkRecord[];
   short_links: ShortLinkRecord[];
   truncated: boolean;
 }> {
-  const cap = Math.max(100, Math.min(10_000, options.maxRecords ?? 5000));
+  const cap = Math.max(1, Math.min(10_000, Math.floor(options.maxRecords ?? 5000)));
   const bookmarks: BookmarkRecord[] = [];
   const shortLinks: ShortLinkRecord[] = [];
   let truncated = false;
 
   let offset = 0;
   while (bookmarks.length < cap) {
-    const page = await listBookmarks(binding, { limit: 90, offset });
+    const remaining = cap - bookmarks.length;
+    const page = await listBookmarks(binding, {
+      limit: Math.min(BOOKMARK_QUERY_CHUNK_SIZE, remaining),
+      offset,
+    });
+    if (page.total > cap) truncated = true;
     bookmarks.push(...page.bookmarks);
     offset += page.bookmarks.length;
     if (offset >= page.total || page.bookmarks.length === 0) break;
-    if (bookmarks.length >= cap && offset < page.total) {
-      truncated = true;
-      break;
-    }
   }
 
   let sOffset = 0;
   while (shortLinks.length < cap) {
-    const page = await listShortLinks(binding, { limit: 90, offset: sOffset });
+    const remaining = cap - shortLinks.length;
+    const page = await listShortLinks(binding, {
+      limit: Math.min(90, remaining),
+      offset: sOffset,
+    });
+    if (page.total > cap) truncated = true;
     shortLinks.push(...page.short_links);
     sOffset += page.short_links.length;
     if (sOffset >= page.total || page.short_links.length === 0) break;
-    if (shortLinks.length >= cap && sOffset < page.total) {
-      truncated = true;
-      break;
-    }
   }
 
   return {
-    bookmarks: bookmarks.slice(0, cap),
-    short_links: shortLinks.slice(0, cap),
+    bookmarks,
+    short_links: shortLinks,
     truncated,
   };
 }
