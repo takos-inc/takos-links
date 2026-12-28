@@ -59,7 +59,7 @@ locals {
     local.accounts_issuer_url != "" ? { OIDC_ISSUER_URL = local.accounts_issuer_url } : {},
     local.has_oidc ? { OIDC_CLIENT_ID = local.accounts_client_id } : {},
     local.has_oidc && local.redirect_uri != "" ? { OIDC_REDIRECT_URI = local.redirect_uri } : {},
-    local.has_oidc && local.accounts_owner_sub != "" ? { OIDC_OWNER_SUB = local.accounts_owner_sub } : {},
+    local.accounts_issuer_url != "" && local.accounts_owner_sub != "" ? { OIDC_OWNER_SUB = local.accounts_owner_sub } : {},
     local.effective_allow_unauth_ui ? { ALLOW_UNAUTHENTICATED_ACCESS = "1" } : {},
     var.mcp_allow_unauthenticated ? { MCP_ALLOW_UNAUTHENTICATED = "1" } : {},
   )
