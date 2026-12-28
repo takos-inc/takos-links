@@ -15,6 +15,7 @@ import {
 } from "../src/shared/url";
 import { exportAllRecords } from "../src/worker/db";
 import { handleFetch } from "../src/worker/index";
+import { base64UrlEncode } from "../src/worker/security";
 import type { LinksEnv } from "../src/worker/types";
 
 const root = resolve(import.meta.dir, "..");
@@ -500,4 +501,579 @@ describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & Sche
       expect(delRes.result.structuredContent.deleted).toBe(true);
     });
   }
+});
+
+describe("Security regression tests: MCP OAuth JWT hardening & OIDC_OWNER_SUB delivery", () => {
+  async function createJwtTestIssuer(issuerUrl: string) {
+    const rsaPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const ecPair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const rsaPub = { ...(await crypto.subtle.exportKey("jwk", rsaPair.publicKey)), kid: "rsa-1", use: "sig" };
+    const ecPub = { ...(await crypto.subtle.exportKey("jwk", ecPair.publicKey)), kid: "ec-1", use: "sig" };
+
+    const encoder = new TextEncoder();
+    async function signJwt(
+      payload: Record<string, unknown>,
+      options: { alg?: "RS256" | "ES256"; typ?: string } = {},
+    ): Promise<string> {
+      const alg = options.alg ?? "RS256";
+      const header: Record<string, unknown> = {
+        alg,
+        kid: alg === "RS256" ? "rsa-1" : "ec-1",
+        ...(options.typ !== undefined ? { typ: options.typ } : {}),
+      };
+      const headerB64 = base64UrlEncode(encoder.encode(JSON.stringify(header)));
+      const payloadB64 = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+      const signingInput = `${headerB64}.${payloadB64}`;
+      const sigBuf =
+        alg === "RS256"
+          ? await crypto.subtle.sign("RSASSA-PKCS1-v1_5", rsaPair.privateKey, encoder.encode(signingInput))
+          : await crypto.subtle.sign(
+              { name: "ECDSA", hash: "SHA-256" },
+              ecPair.privateKey,
+              encoder.encode(signingInput),
+            );
+      return `${signingInput}.${base64UrlEncode(new Uint8Array(sigBuf))}`;
+    }
+
+    function createFetch(options?: {
+      userinfoFetch?: typeof fetch;
+      tokenResponse?: (nonceHint?: string) => Promise<Record<string, unknown>>;
+    }): typeof fetch {
+      return (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === `${issuerUrl}/.well-known/openid-configuration`) {
+          return new Response(
+            JSON.stringify({
+              issuer: issuerUrl,
+              authorization_endpoint: `${issuerUrl}/oauth/authorize`,
+              token_endpoint: `${issuerUrl}/oauth/token`,
+              jwks_uri: `${issuerUrl}/oauth/jwks`,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url === `${issuerUrl}/oauth/jwks`) {
+          return new Response(JSON.stringify({ keys: [rsaPub, ecPub] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === `${issuerUrl}/oauth/token` && options?.tokenResponse) {
+          return new Response(JSON.stringify(await options.tokenResponse()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (options?.userinfoFetch) {
+          return options.userinfoFetch(input, init);
+        }
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      }) as typeof fetch;
+    }
+
+    return { signJwt, createFetch };
+  }
+
+  async function postMcpPing(env: LinksEnv, bearer: string): Promise<Response> {
+    return req(env, "/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bearer}`,
+        "MCP-Protocol-Version": "2025-11-25",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+  }
+
+  test("disables generic JWKS JWT fallback when Takosumi Interface OAuth context is configured", async () => {
+    const issuerUrl = "https://accounts.takosumi.test";
+    const issuer = await createJwtTestIssuer(issuerUrl);
+    const now = Math.floor(Date.now() / 1000);
+    const oauthMock = createMockInterfaceOAuthFetch({
+      issuerUrl,
+      tokens: {
+        taksrv_owner_ok: {
+          sub: "owner-links",
+          aud: "https://links.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_links",
+            capsule_id: "cap_links",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_links",
+            interface_resolved_revision: 3,
+          },
+        },
+        taksrv_other_user: {
+          sub: "attacker-user",
+          aud: "https://links.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_links",
+            capsule_id: "cap_links",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_other",
+            interface_resolved_revision: 3,
+          },
+        },
+      },
+    });
+
+    const env = await createEnv({
+      MCP_AUTH_TOKEN: undefined,
+      APP_WORKSPACE_ID: "ws_links",
+      APP_CAPSULE_ID: "cap_links",
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_CLIENT_ID: "links-ui-client",
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: issuer.createFetch({ userinfoFetch: oauthMock.fetch }),
+      __INTERFACE_TOKEN_CACHE__: createInterfaceTokenCache({ ttlMs: 30_000 }),
+    });
+
+    // Even a properly scoped, issuer-signed JWT MUST be rejected when Takosumi Interface OAuth is active
+    const scopedJwt = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scope: "mcp.invoke",
+        exp: now + 300,
+      },
+      { typ: "at+jwt" },
+    );
+    expect((await postMcpPing(env, scopedJwt)).status).toBe(401);
+
+    // OIDC ID token and capsuleId-targeted JWTs MUST also be rejected
+    const idToken = await issuer.signJwt({
+      iss: issuerUrl,
+      sub: "owner-links",
+      aud: "links-ui-client",
+      nonce: "login-nonce",
+      exp: now + 300,
+    });
+    expect((await postMcpPing(env, idToken)).status).toBe(401);
+
+    const capsuleAudJwt = await issuer.signJwt({
+      iss: issuerUrl,
+      sub: "owner-links",
+      aud: "cap_links",
+      scope: "mcp.invoke",
+      exp: now + 300,
+    });
+    expect((await postMcpPing(env, capsuleAudJwt)).status).toBe(401);
+
+    // Partial Takosumi context (workspace set without capsule) MUST fail closed on JWT fallback
+    const partialEnv = await createEnv({
+      MCP_AUTH_TOKEN: undefined,
+      APP_WORKSPACE_ID: "ws_links",
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: issuer.createFetch(),
+    });
+    expect((await postMcpPing(partialEnv, scopedJwt)).status).toBe(401);
+
+    // Positive control: active Takosumi Interface OAuth opaque token for owner succeeds
+    expect((await postMcpPing(env, "taksrv_owner_ok")).status).toBe(200);
+    // Negative control: non-owner Takosumi Interface OAuth token is rejected by OIDC_OWNER_SUB
+    expect((await postMcpPing(env, "taksrv_other_user")).status).toBe(401);
+  });
+
+  test("standalone OIDC/OAuth2 MCP JWT verifier rejects ID tokens, wrong aud, missing mcp.invoke scope, and bad multi-aud azp while accepting valid access tokens", async () => {
+    const issuerUrl = "https://accounts.takosumi.test";
+    const issuer = await createJwtTestIssuer(issuerUrl);
+    const now = Math.floor(Date.now() / 1000);
+
+    const env = await createEnv({
+      MCP_AUTH_TOKEN: undefined,
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_CLIENT_ID: "links-ui-client",
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: issuer.createFetch(),
+    });
+
+    // Negative attack payloads — all must be rejected with 401
+    const rejectedTokens = [
+      // 1. OIDC ID token with aud = OIDC_CLIENT_ID
+      await issuer.signJwt({
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "links-ui-client",
+        nonce: "n-123",
+        exp: now + 300,
+      }),
+      // 2. Bare origin audience (missing /mcp suffix)
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: "https://links.example.com",
+          scope: "mcp.invoke",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+      // 3. OIDC_CLIENT_ID audience even with mcp.invoke scope
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: "links-ui-client",
+          scope: "mcp.invoke",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+      // 4. Correct /mcp audience but missing scope/scp
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: "https://links.example.com/mcp",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+      // 5. Wrong scope (including prefix-collision attempt)
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: "https://links.example.com/mcp",
+          scope: "openid profile mcp.invoke.extra",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+      // 6. ID token disguised with /mcp audience + scope via token_use === "id"
+      await issuer.signJwt({
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scope: "mcp.invoke",
+        token_use: "id",
+        exp: now + 300,
+      }),
+      // 7. Non-access header typ ("id+jwt")
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: "https://links.example.com/mcp",
+          scope: "mcp.invoke",
+          exp: now + 300,
+        },
+        { typ: "id+jwt" },
+      ),
+      // 8. ID-token-only claim `nonce` present
+      await issuer.signJwt({
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scope: "mcp.invoke",
+        nonce: "unexpected-nonce",
+        exp: now + 300,
+      }),
+      // 9. ID-token-only claim `at_hash` present
+      await issuer.signJwt({
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scope: "mcp.invoke",
+        at_hash: "fake-at-hash",
+        exp: now + 300,
+      }),
+      // 10. Multi-audience JWT missing azp
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: ["https://links.example.com/mcp", "https://other.example/api"],
+          scope: "mcp.invoke",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+      // 11. Multi-audience JWT with mismatched azp
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "owner-links",
+          aud: ["https://links.example.com/mcp", "https://other.example/api"],
+          azp: "untrusted-client",
+          scope: "mcp.invoke",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+      // 12. Valid scoped token for non-owner subject
+      await issuer.signJwt(
+        {
+          iss: issuerUrl,
+          sub: "other-user",
+          aud: "https://links.example.com/mcp",
+          scope: "mcp.invoke",
+          exp: now + 300,
+        },
+        { typ: "at+jwt" },
+      ),
+    ];
+
+    for (const badToken of rejectedTokens) {
+      expect((await postMcpPing(env, badToken)).status).toBe(401);
+    }
+
+    // Multi-audience JWT when OIDC_CLIENT_ID is unset MUST fail closed
+    const noClientIdEnv = await createEnv({
+      MCP_AUTH_TOKEN: undefined,
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: issuer.createFetch(),
+    });
+    const multiAudMatchingClient = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: ["https://links.example.com/mcp", "https://accounts.takosumi.test/userinfo"],
+        azp: "links-ui-client",
+        scope: "mcp.invoke",
+        exp: now + 300,
+      },
+      { typ: "at+jwt" },
+    );
+    expect((await postMcpPing(noClientIdEnv, multiAudMatchingClient)).status).toBe(401);
+
+    // Positive controls:
+    // 1. Valid RS256 RFC 9068 access token (space-delimited scope)
+    const validRs256 = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scope: "openid mcp.invoke",
+        token_use: "access",
+        exp: now + 300,
+      },
+      { alg: "RS256", typ: "at+jwt" },
+    );
+    expect((await postMcpPing(env, validRs256)).status).toBe(200);
+
+    // 2. Valid ES256 access token using `scp` array and external MCP client `azp`
+    const validEs256 = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scp: ["profile", "mcp.invoke"],
+        azp: "external-mcp-agent",
+        exp: now + 300,
+      },
+      { alg: "ES256", typ: "JWT" },
+    );
+    expect((await postMcpPing(env, validEs256)).status).toBe(200);
+
+    // 3. Valid multi-audience access token when azp matches configured OIDC_CLIENT_ID
+    expect((await postMcpPing(env, multiAudMatchingClient)).status).toBe(200);
+  });
+
+  test("browser OIDC /api/auth/callback still accepts valid ID tokens and rejects access tokens or invalid multi-aud azp", async () => {
+    const issuerUrl = "https://accounts.takosumi.test";
+    const issuer = await createJwtTestIssuer(issuerUrl);
+    const now = Math.floor(Date.now() / 1000);
+
+    let nextIdToken = "";
+    const env = await createEnv({
+      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      APP_SESSION_SECRET: "0123456789abcdef0123456789abcdef",
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_CLIENT_ID: "links-ui-client",
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: issuer.createFetch({
+        tokenResponse: async () => ({ id_token: nextIdToken }),
+      }),
+    });
+
+    async function startLogin(): Promise<{ state: string; nonce: string; cookie: string }> {
+      const loginRes = await req(env, "/api/auth/login");
+      expect(loginRes.status).toBe(302);
+      const authUrl = new URL(loginRes.headers.get("Location")!);
+      const cookie = loginRes.headers.get("Set-Cookie")!.split(";")[0]!;
+      return {
+        state: authUrl.searchParams.get("state")!,
+        nonce: authUrl.searchParams.get("nonce")!,
+        cookie,
+      };
+    }
+
+    // Reject access token (typ: "at+jwt") replayed as id_token
+    const tx1 = await startLogin();
+    nextIdToken = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "links-ui-client",
+        nonce: tx1.nonce,
+        exp: now + 300,
+      },
+      { typ: "at+jwt" },
+    );
+    expect(
+      (
+        await req(env, `/api/auth/callback?code=c1&state=${encodeURIComponent(tx1.state)}`, {
+          headers: { Cookie: tx1.cookie },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Reject multi-audience ID token without matching azp
+    const tx2 = await startLogin();
+    nextIdToken = await issuer.signJwt({
+      iss: issuerUrl,
+      sub: "owner-links",
+      aud: ["links-ui-client", "other-client"],
+      nonce: tx2.nonce,
+      exp: now + 300,
+    });
+    expect(
+      (
+        await req(env, `/api/auth/callback?code=c2&state=${encodeURIComponent(tx2.state)}`, {
+          headers: { Cookie: tx2.cookie },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Positive control: valid OIDC ID token succeeds and sets session cookie
+    const tx3 = await startLogin();
+    nextIdToken = await issuer.signJwt({
+      iss: issuerUrl,
+      sub: "owner-links",
+      aud: "links-ui-client",
+      nonce: tx3.nonce,
+      name: "Owner",
+      exp: now + 300,
+    });
+    const okRes = await req(
+      env,
+      `/api/auth/callback?code=c3&state=${encodeURIComponent(tx3.state)}`,
+      { headers: { Cookie: tx3.cookie } },
+    );
+    expect(okRes.status).toBe(302);
+    expect(okRes.headers.get("Set-Cookie")).toContain("takos_session=");
+  });
+
+  test("enforces OIDC_OWNER_SUB on /mcp without OIDC_CLIENT_ID and verifies Edge v1/v2 OpenTofu modules emit OIDC_OWNER_SUB independent of client_id", async () => {
+    // 1. OpenTofu modules (v1 and v2) MUST emit OIDC_OWNER_SUB whenever issuer_url and owner_sub are set,
+    //    even without takosumi_accounts_client_id (i.e., NOT gated on local.has_oidc).
+    for (const relPath of [
+      "deploy/takoform-edge-v1/main.tf",
+      "deploy/takoform-edge-v2/main.tf",
+    ]) {
+      const tf = readFileSync(join(root, relPath), "utf8");
+      expect(tf).toContain(
+        'local.accounts_issuer_url != "" && local.accounts_owner_sub != "" ? { OIDC_OWNER_SUB = local.accounts_owner_sub } : {}',
+      );
+      expect(tf).not.toMatch(/local\.has_oidc\s*&&\s*local\.accounts_owner_sub\s*!=\s*""/u);
+    }
+
+    // 2. Runtime verification without OIDC_CLIENT_ID (e.g., APP_ACCESS_TOKEN UI + Accounts MCP OAuth)
+    const issuerUrl = "https://accounts.takosumi.test";
+    const issuer = await createJwtTestIssuer(issuerUrl);
+    const now = Math.floor(Date.now() / 1000);
+    const oauthMock = createMockInterfaceOAuthFetch({
+      issuerUrl,
+      tokens: {
+        taksrv_owner: {
+          sub: "owner-links",
+          aud: "https://links.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_links",
+            capsule_id: "cap_links",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_owner",
+            interface_resolved_revision: 1,
+          },
+        },
+        taksrv_non_owner: {
+          sub: "non-owner",
+          aud: "https://links.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_links",
+            capsule_id: "cap_links",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_non_owner",
+            interface_resolved_revision: 1,
+          },
+        },
+      },
+    });
+
+    const interfaceEnv = await createEnv({
+      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      APP_ACCESS_TOKEN: "standalone-ui-passphrase-123456",
+      MCP_AUTH_TOKEN: undefined,
+      APP_WORKSPACE_ID: "ws_links",
+      APP_CAPSULE_ID: "cap_links",
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_CLIENT_ID: undefined,
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: oauthMock.fetch,
+      __INTERFACE_TOKEN_CACHE__: createInterfaceTokenCache({ ttlMs: 30_000 }),
+    });
+
+    // UI auth stays in token mode unaffected by OIDC_OWNER_SUB
+    const authStatus = (await (await req(interfaceEnv, "/api/auth/status")).json()) as {
+      authMode: string;
+    };
+    expect(authStatus.authMode).toBe("token");
+
+    // Takosumi Interface OAuth on /mcp enforces OIDC_OWNER_SUB even without OIDC_CLIENT_ID
+    expect((await postMcpPing(interfaceEnv, "taksrv_non_owner")).status).toBe(401);
+    expect((await postMcpPing(interfaceEnv, "taksrv_owner")).status).toBe(200);
+
+    // Standalone OAuth2 JWT on /mcp also enforces OIDC_OWNER_SUB without OIDC_CLIENT_ID
+    const standaloneJwtEnv = await createEnv({
+      MCP_AUTH_TOKEN: undefined,
+      OIDC_ISSUER_URL: issuerUrl,
+      OIDC_CLIENT_ID: undefined,
+      OIDC_OWNER_SUB: "owner-links",
+      __OIDC_FETCH__: issuer.createFetch(),
+    });
+    const nonOwnerJwt = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "non-owner",
+        aud: "https://links.example.com/mcp",
+        scope: "mcp.invoke",
+        exp: now + 300,
+      },
+      { typ: "at+jwt" },
+    );
+    const ownerJwt = await issuer.signJwt(
+      {
+        iss: issuerUrl,
+        sub: "owner-links",
+        aud: "https://links.example.com/mcp",
+        scope: "mcp.invoke",
+        exp: now + 300,
+      },
+      { typ: "at+jwt" },
+    );
+    expect((await postMcpPing(standaloneJwtEnv, nonOwnerJwt)).status).toBe(401);
+    expect((await postMcpPing(standaloneJwtEnv, ownerJwt)).status).toBe(200);
+  });
 });
